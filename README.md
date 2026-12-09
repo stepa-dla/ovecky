@@ -68,3 +68,6 @@ Volby jdou kombinovat: `index.html?cas=90&snih`.
 
 Bečení oveček: reinsamba, [„110419-000_sheep_bleating.wav“](https://freesound.org/people/reinsamba/sounds/119161/), a HerbertBoland, [„Sheeheep.wav“](https://freesound.org/people/HerbertBoland/sounds/75190/). Obě nahrávky jsou pod licencí CC BY, výřezy pocházejí ze sady ESC-50 (K. J. Piczak).
 Písma Alegreya a Alegreya SC (Juan Pablo del Peral, Huerta Tipográfica) jsou pod licencí SIL OFL. Spojení zajišťuje [PeerJS](https://github.com/peers/peerjs) (MIT), QR kód [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) (MIT).
+
+## Když se mobil nepřipojí
+Mobil zkouší zároveň přímé spojení a náhradní cestu přes veřejné servery MQTT (eclipseprojects.io, emqx.io, hivemq.com, mosquitto.org), takže by to mělo jít z libovolné sítě. Zkontroluj, že televize má internet a v rohu nic nehlásí. Na mobilu otevři `hrac.html?ladit`: dole se ukáže, který server odpovídá.

@@ -343,6 +343,102 @@ return { A, init, resume, running, setVol, music: musicSafe, musicOff, play: pla
 </script>
 <script>
 /* =====================================================================
+   MOST – náhradní cesta mezi mobilem a televizí přes veřejný server MQTT (WebSocket).
+   Použije se, když přímé spojení WebRTC nejde (mobil na datech, televize za přísnou wifi…).
+   Malý klient MQTT 3.1.1: CONNECT, SUBSCRIBE, PUBLISH (QoS 0), PINGREQ; po výpadku se sám připojí znovu.
+   Témata: <TV_ID>/tv = schránka televize, <TV_ID>/m/<mid> = schránka mobilu (mid je nové při každém připojení).
+   Obálka mobil → TV: {f: mid, d: zpráva} | {f: mid, x: 1} (odchází).  TV → mobil: zpráva jako přes PeerJS,
+   navíc tu? / tu (je tu televize?) a bye (televize spojení zavřela).
+   ?mqtt=wss://…,wss://… nahradí seznam serverů (test s místním serverem).
+   ===================================================================== */
+const MOST_URLS = (() => {
+  const q = new URLSearchParams(location.search).get('mqtt');
+  if (q) return q.split(',').filter(Boolean);
+  return ['wss://mqtt.eclipseprojects.io/mqtt', 'wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];   // první je na portu 443 (projde i přísnou sítí), ostatní jsou záloha
+})();
+const MOST_ENC = new TextEncoder(), MOST_DEC = new TextDecoder();
+function mostName(url) {                                              // emqx, hivemq, mosquitto, eclipseprojects (do stavu a ladění)
+  const hp = url.replace(/^wss?:\/\//, '').split('/')[0], host = hp.split(':')[0], h = host.split('.');
+  return /^(localhost|[\d.]+)$/.test(host) ? hp : h.length > 2 ? h[h.length - 2] : h[0];
+}
+function mostStr(s) { const b = MOST_ENC.encode(s), o = new Uint8Array(2 + b.length); o[0] = b.length >> 8; o[1] = b.length & 255; o.set(b, 2); return o; }
+function mostPacket(head, parts) {
+  let n = 0; for (const p of parts) n += p.length;
+  const len = []; let r = n;
+  do { let d = r % 128; r = Math.floor(r / 128); if (r) d |= 128; len.push(d); } while (r);
+  const out = new Uint8Array(1 + len.length + n); out[0] = head; out.set(len, 1);
+  let o = 1 + len.length; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+/** Spojení s jedním serverem. h = { up(c), down(c), msg(topic, text) }.  Vrací c: { pub, sub, close, ok, name, err }. */
+function mostClient(url, h) {
+  const C = { url, name: mostName(url), ok: false, err: '', ws: null, subs: [], closed: false, buf: new Uint8Array(0), wait: 1500, timer: 0, rx: 0, pid: 1 };
+  const id = 'bt' + Math.random().toString(36).slice(2, 12);
+  const raw = u8 => { const ws = C.ws; try { if (ws && ws.readyState === 1 && ws.bufferedAmount < 65536) ws.send(u8); } catch (e) { /* padá */ } };
+  const sendSub = t => { const p = C.pid = C.pid % 65000 + 1; raw(mostPacket(0x82, [[p >> 8, p & 255], mostStr(t), [0]])); };
+  function open() {
+    if (C.closed) return;
+    let ws;
+    try { ws = new WebSocket(url, 'mqtt'); } catch (e) { C.err = 'adresa'; later(); return; }
+    ws.binaryType = 'arraybuffer'; C.ws = ws; C.buf = new Uint8Array(0);
+    const slow = setTimeout(() => { if (C.ws === ws && !C.ok) { C.err = 'neodpovídá'; try { ws.close(); } catch (e) { /* nic */ } } }, 9000);
+    ws.onopen = () => { C.rx = Date.now(); raw(mostPacket(0x10, [mostStr('MQTT'), [4, 0x02, 0, 60], mostStr(id)])); };   // čistá relace, keepalive 60 s
+    ws.onmessage = e => { C.rx = Date.now(); if (e.data instanceof ArrayBuffer) feed(new Uint8Array(e.data)); };
+    ws.onerror = () => { if (!C.err) C.err = 'nedostupný'; };
+    ws.onclose = () => {
+      clearTimeout(slow);
+      if (C.ws !== ws) return;
+      C.ws = null; const was = C.ok; C.ok = false;
+      if (was && h.down) h.down(C);
+      later();
+    };
+  }
+  function later() { if (C.closed) return; clearTimeout(C.timer); C.timer = setTimeout(open, C.wait); C.wait = Math.min(30000, C.wait * 2); }
+  function feed(chunk) {
+    let b = chunk;
+    if (C.buf.length) { b = new Uint8Array(C.buf.length + chunk.length); b.set(C.buf); b.set(chunk, C.buf.length); }
+    let i = 0;
+    while (b.length - i >= 2) {
+      let k = i + 1, len = 0, mul = 1, d = 0, short = false;
+      do { if (k >= b.length) { short = true; break; } d = b[k++]; len += (d & 127) * mul; mul *= 128; } while ((d & 128) && mul <= 2097152);
+      if (short || k + len > b.length) break;
+      packet(b[i] >> 4, b[i] & 15, b.subarray(k, k + len));
+      i = k + len;
+    }
+    C.buf = b.slice(i);
+  }
+  function packet(type, flags, body) {
+    if (type === 2) {                                                   // CONNACK
+      if (body[1] === 0) { C.ok = true; C.err = ''; C.wait = 1500; C.subs.forEach(sendSub); if (h.up) h.up(C); }
+      else { C.err = 'odmítl (' + body[1] + ')'; try { C.ws.close(); } catch (e) { /* nic */ } }
+    } else if (type === 3) {                                            // PUBLISH
+      const tl = body[0] << 8 | body[1]; let o = 2 + tl;
+      const topic = MOST_DEC.decode(body.subarray(2, o));
+      if ((flags >> 1) & 3) o += 2;                                     // QoS > 0 má id zprávy (neodebíráme, ale pro jistotu)
+      if (h.msg) h.msg(topic, MOST_DEC.decode(body.subarray(o)));
+    }
+  }
+  const ping = setInterval(() => {
+    if (!C.ok) return;
+    raw(new Uint8Array([0xC0, 0]));
+    if (Date.now() - C.rx > 75000) { C.err = 'zamrzl'; try { C.ws.close(); } catch (e) { /* nic */ } }
+  }, 25000);
+  C.pub = (topic, text) => { if (C.ok) raw(mostPacket(0x30, [mostStr(topic), MOST_ENC.encode(text)])); };
+  C.sub = topic => { if (!C.subs.includes(topic)) C.subs.push(topic); if (C.ok) sendSub(topic); };
+  C.close = () => {
+    if (C.closed) return;
+    C.closed = true; C.ok = false; clearTimeout(C.timer); clearInterval(ping);
+    const ws = C.ws; C.ws = null;
+    if (ws) { try { if (ws.readyState === 1) ws.send(new Uint8Array([0xE0, 0])); ws.close(); } catch (e) { /* nic */ } }
+  };
+  open();
+  return C;
+}
+
+</script>
+<script>
+/* =====================================================================
    OVLADAČ PASTÝŘE (mobil) – spojí se s televizí (ID je pevné, z vytištěného QR kódu; #ID v adrese ho přepíše).
    Celý displej je ovládací plocha: kam položíš prst, tam se objeví věneček pastýře (stejný jako na obrazovce)
    a táhnutím ho vedeš; barevný oblouček ukazuje směr. Zvuk a vibrace posílá televize.
@@ -353,7 +449,8 @@ const Q = new URLSearchParams(location.search);
 const $ = id => document.getElementById(id);
 const TV = decodeURIComponent(location.hash.slice(1) || Q.get('tv') || 'betlem-m9x32kug');
 const PREVIEW = Q.get('nahled');
-const ME = { i: -1, name: '', col: '#ecebe5', st: null, peer: null, conn: null, ph: 'conn', snd: true, sentAt: 0, connT: 0, retryT: 0, spk: false, audioRep: null };
+const ME = { i: -1, name: '', col: '#ecebe5', st: null, att: null, conn: null, via: '', ph: 'conn', snd: true, sentAt: 0, retryT: 0, spk: false, audioRep: null };
+const NO_P2P = Q.has('bezp2p'), NO_MOST = Q.has('bezmostu');     // jen pro zkoušky: bez přímého spojení / bez náhradní cesty
 const J = { id: null, ox: 0, oy: 0, x: 0, y: 0, on: false, dir: -Math.PI / 2, rot: 0 };
 let cid = '';
 try { cid = localStorage.getItem('betlem_cid') || ''; } catch (e) { /* bez úložiště */ }
@@ -365,29 +462,101 @@ function peerOpts() {                                              // stejné ja
   const m = /^([^:/]+)(?::(\d+))?(\/.*)?$/.exec(p) || [];
   return { host: m[1] || 'localhost', port: +(m[2] || 9000), path: m[3] || '/', secure: location.protocol === 'https:', debug: 1 };
 }
+/* Připojení: zároveň zkouší přímé spojení (PeerJS/WebRTC) a náhradní cestu přes MQTT (most.js).
+   Co odpoví první, to se použije; když se přímé spojení naváže později, mobil na něj přejde (pošle znovu hello,
+   televize ho pozná podle cid a nechá mu pastýře). */
 function connect() {
   clearTimeout(ME.retryT); ME.retryT = 0;
   cleanup();
   if (ME.ph !== 'lost' && ME.ph !== 'notv') setPh('conn');
   render();
-  const peer = new Peer(undefined, peerOpts()); ME.peer = peer;
+  const A = { t0: performance.now(), mid: cid + Math.random().toString(36).slice(2, 6), peer: null, pc: null, mc: null,
+    p2p: NO_P2P ? 'vypnuto' : 'hledám', p2pDead: NO_P2P, noTv: false, cl: [], hit: null, probeAt: 0, tick: 0 };
+  ME.att = A;
+  if (!NO_P2P) p2pTry(A);
+  if (!NO_MOST) mostTry(A);
+  A.tick = setInterval(() => decide(A), 250);
+}
+function p2pTry(A) {
+  const peer = new Peer(undefined, peerOpts()); A.peer = peer;
   peer.on('open', () => {
-    if (peer !== ME.peer) return;
-    const conn = peer.connect(TV, { serialization: 'json', reliable: true }); ME.conn = conn;
-    conn.on('open', () => { if (conn !== ME.conn) return; clearTimeout(ME.connT); send({ t: 'hello', cid }); reportAudio(true); });
-    conn.on('data', m => { if (conn === ME.conn) onMsg(m); });
-    conn.on('close', () => { if (conn === ME.conn) lost(); });
-    conn.on('error', () => { if (conn === ME.conn) lost(); });
+    if (A !== ME.att) return;
+    A.p2p = 'spojuji';
+    const conn = peer.connect(TV, { serialization: 'json', reliable: true });
+    conn.on('open', () => {
+      if (A !== ME.att) return;
+      A.pc = conn; A.p2p = 'ano';
+      const prev = ME.conn; ME.conn = conn; ME.via = 'p2p';
+      send({ t: 'hello', cid }); reportAudio(true);
+      if (prev) prev.close(true);                                         // z náhradní cesty na přímé spojení (televize starou linku zavře sama)
+      A.cl.forEach(c => c.close()); A.cl = [];
+    });
+    conn.on('data', m => { if (ME.conn === conn) onMsg(m); });
+    conn.on('close', () => { if (ME.conn === conn) lost(); else if (A === ME.att) { A.p2pDead = true; A.p2p = 'nejde'; } });
+    conn.on('error', () => { if (ME.conn === conn) lost(); else if (A === ME.att) { A.p2pDead = true; A.p2p = 'nejde'; } });
   });
-  peer.on('error', e => { if (peer !== ME.peer) return; if (e && e.type === 'peer-unavailable') setPh('notv'); lost(); });
-  peer.on('disconnected', () => { if (peer === ME.peer && !(ME.conn && ME.conn.open)) lost(); });
-  clearTimeout(ME.connT);
-  ME.connT = setTimeout(() => { if (peer === ME.peer && !(ME.conn && ME.conn.open)) lost(); }, 15000);   // nepřipojilo se → znovu
+  peer.on('error', e => {                                                 // chyba zprostředkovatele; běžící spojení s televizí nechá být
+    if (A !== ME.att || ME.conn === A.pc && A.pc) return;
+    A.p2pDead = true; A.p2p = 'nejde (' + (e && e.type || '?') + ')';
+    if (e && e.type === 'peer-unavailable') A.noTv = true;
+  });
+  peer.on('disconnected', () => { if (A === ME.att && !A.pc) { A.p2pDead = true; A.p2p = 'nejde (server)'; } });
+}
+function mostTry(A) {
+  const mine = TV + '/m/' + A.mid, tvT = TV + '/tv';
+  A.probe = c => c.pub(tvT, JSON.stringify({ f: A.mid, d: { t: 'tu?' } }));
+  A.cl = MOST_URLS.map(url => {
+    const c = mostClient(url, {
+      up: () => { if (A === ME.att && !A.hit) A.probe(c); },
+      down: () => { if (A === ME.att && A.mc && ME.conn === A.mc && A.hit === c) lost(); },
+      msg: (topic, text) => {
+        if (A !== ME.att) return;
+        let m; try { m = JSON.parse(text); } catch (e) { return; }
+        if (!m || typeof m !== 'object') return;
+        if (m.t === 'tu') { if (!A.hit) A.hit = c; return; }                 // televize je na tomhle serveru (vyhrává první)
+        if (c !== A.hit || !A.mc || ME.conn !== A.mc) return;
+        if (m.t === 'bye') lost(); else onMsg(m);
+      }
+    });
+    c.sub(mine);
+    return c;
+  });
+}
+function mostUse(A) {
+  const c = A.hit, tvT = TV + '/tv';
+  A.cl.forEach(x => { if (x !== c) x.close(); }); A.cl = [c];
+  const conn = {
+    open: true, via: c.name,
+    send: m => c.pub(tvT, JSON.stringify({ f: A.mid, d: m })),
+    close(quiet) { if (!conn.open) return; conn.open = false; if (!quiet) c.pub(tvT, JSON.stringify({ f: A.mid, x: 1 })); }
+  };
+  A.mc = conn; ME.conn = conn; ME.via = c.name;
+  send({ t: 'hello', cid }); reportAudio(true);
+}
+function decide(A) {
+  if (A !== ME.att) { clearInterval(A.tick); return; }
+  const t = performance.now() - A.t0;
+  if (ME.conn) {                                                          // spojeno; přímé spojení se může ještě dohledat
+    if (ME.conn === A.mc && A.peer && !A.pc && (A.p2pDead || t > 25000)) { try { A.peer.destroy(); } catch (e) { /* nic */ } A.peer = null; clearInterval(A.tick); }
+    else if (ME.conn !== A.mc || !A.peer) clearInterval(A.tick);
+    return;
+  }
+  if (A.hit) { mostUse(A); return; }
+  if (!NO_MOST && t - A.probeAt > 2000) { A.probeAt = t; A.cl.forEach(c => { if (c.ok) A.probe(c); }); }   // televize mohla zrovna naběhnout
+  if (t > 15000 || (A.p2pDead && (NO_MOST || t > 9000))) {
+    clearInterval(A.tick);
+    if (A.noTv) setPh('notv');
+    lost();
+  }
 }
 function cleanup() {
-  const c = ME.conn, p = ME.peer; ME.conn = ME.peer = null;
+  const A = ME.att, c = ME.conn; ME.att = null; ME.conn = null; ME.via = '';
   try { if (c) c.close(); } catch (e) { /* nic */ }
-  try { if (p) p.destroy(); } catch (e) { /* nic */ }
+  if (A) {
+    clearInterval(A.tick);
+    try { if (A.peer) A.peer.destroy(); } catch (e) { /* nic */ }
+    A.cl.forEach(x => x.close());
+  }
 }
 function lost() {
   if (ME.retryT || ME.kicked) return;
@@ -547,17 +716,18 @@ cv.addEventListener('pointerdown', e => {
 cv.addEventListener('pointermove', e => { if (e.pointerId === J.id) { move(e); e.preventDefault(); } });
 const end = e => { if (e.pointerId !== J.id) return; J.id = null; J.on = false; J.x = J.y = 0; sendIn(); draw(); };
 cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end); cv.addEventListener('lostpointercapture', end);
+const inGap = () => ME.via && ME.via !== 'p2p' ? 90 : 45;        // přes náhradní cestu stačí ~11 zpráv za s
 function move(e) {
   const R = V.R; let dx = e.clientX - J.ox, dy = e.clientY - J.oy; const d = Math.hypot(dx, dy);
   if (d > R) { J.ox += dx / d * (d - R); J.oy += dy / d * (d - R); dx = e.clientX - J.ox; dy = e.clientY - J.oy; }   // věneček jde za prstem
   J.x = dx / R; J.y = dy / R;
   if (Math.hypot(J.x, J.y) < 0.1) J.x = J.y = 0;
   draw();
-  if (performance.now() - ME.sentAt > 45) sendIn();
+  if (performance.now() - ME.sentAt > inGap()) sendIn();
 }
 function sendIn() { send({ t: 'in', x: +J.x.toFixed(3), y: +J.y.toFixed(3) }); }
 setInterval(() => {                                                 // joystick 20× za s, jinak „jsem tu“ každou sekundu
-  if (J.on) sendIn(); else if (performance.now() - ME.sentAt > 1000) send({ t: 'hb' });
+  if (J.on) { if (performance.now() - ME.sentAt > inGap()) sendIn(); } else if (performance.now() - ME.sentAt > 1000) send({ t: 'hb' });
   if (ME.ph === 'game' && !PREVIEW && performance.now() - (ME.lastMsg || 0) > 6000) { cleanup(); lost(); }   // televize zmlkla (vypnutá, bez internetu)
 }, 50);
 
@@ -589,9 +759,10 @@ function keepAwake() {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible' || PREVIEW) return;
   keepAwake(); Zvuk.resume();
-  if (!(ME.conn && ME.conn.open) && !ME.kicked) connect();          // po odemčení mobilu hned znovu připojit
+  if (!(ME.conn && ME.conn.open) && !ME.kicked && !ME.att) connect();   // po odemčení mobilu hned znovu připojit
 });
 document.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('pagehide', () => { if (ME.conn && ME.via !== 'p2p') ME.conn.close(); });   // náhradní cesta: rozloučit se, ať televize hned uvolní pastýře
 window.addEventListener('hashchange', () => location.reload());
 window.addEventListener('resize', fit);
 if (document.fonts) document.fonts.ready.then(() => { layout(); draw(); });
@@ -611,7 +782,21 @@ function preview(k) {
 }
 fit();
 if (PREVIEW) preview(PREVIEW); else connect();
-window.pastyr = { me: () => ({ i: ME.i, ph: ME.ph, st: ME.st, audio: Zvuk.running(), nsnd: ME.nsnd || 0, music: ME.spk }), J };
+// ?ladit: malý řádek dole – jak se mobil připojuje (přímo / náhradní cestou přes který server)
+function netInfo() {
+  const A = ME.att;
+  if (!A) return 'nepřipojeno';
+  const t = Math.round((performance.now() - A.t0) / 1000);
+  const most = NO_MOST ? 'vypnuto' : A.cl.map(c => c.name + (c === A.hit ? ' ✓' : c.ok ? ' ·' : c.err ? ' ✗ ' + c.err : ' …')).join(', ');
+  return `${t} s · přímo: ${A.p2p} · náhradní cesta: ${most} · používám: ${ME.via || '—'}`;
+}
+if (Q.has('ladit')) {
+  const d = document.createElement('div'); d.id = 'ladit';
+  d.style.cssText = 'position:fixed;left:22px;right:22px;bottom:22px;font:12px/1.35 system-ui,sans-serif;color:#ecebe5;opacity:.75;pointer-events:none;z-index:9';
+  document.body.appendChild(d);
+  setInterval(() => { d.textContent = netInfo(); }, 500);
+}
+window.pastyr = { me: () => ({ i: ME.i, ph: ME.ph, st: ME.st, audio: Zvuk.running(), nsnd: ME.nsnd || 0, music: ME.spk, via: ME.via }), J, net: netInfo };
 
 </script>
 </body>
