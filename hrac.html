@@ -619,6 +619,7 @@ function render() {
       else line = me.n ? `Tvůj pastýř zahnal ${ovecek(me.n)}.` : 'Žeň ovečky vrátky do ohrady s chlévem.';
     }
   }
+  if (live && !PREVIEW && ME.snd && !Zvuk.running() && !note) note = 'Zvuk zatím nehraje. Klepni kamkoli na plochu.';
   document.body.classList.toggle('me', live);
   setText('name', name); setText('time', time); setText('line', line); setText('note', note);
   const b = $('ready'); b.hidden = ready === null;
@@ -732,14 +733,27 @@ setInterval(() => {                                                 // joystick 
 }, 50);
 
 // ------------------------------------------------------------ zvuk, vibrace, nezhasínání
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function silentLoop() {                                              // iOS: tiché přehrávání přes <audio> zařídí, že Web Audio hraje i při vypnutém zvonění (boční přepínač)
+  if (!IOS || ME.sil) return;
+  try {
+    const n = 800, b = new Uint8Array(44 + n), dv = new DataView(b.buffer), w = (o, t) => { for (let i = 0; i < t.length; i++) b[o + i] = t.charCodeAt(i); };
+    w(0, 'RIFF'); dv.setUint32(4, 36 + n, true); w(8, 'WAVEfmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, 8000, true); dv.setUint32(28, 8000, true); dv.setUint16(32, 1, true); dv.setUint16(34, 8, true); w(36, 'data'); dv.setUint32(40, n, true); b.fill(128, 44);
+    const a = new Audio(URL.createObjectURL(new Blob([b], { type: 'audio/wav' }))); a.loop = true; ME.sil = a;
+    const pr = a.play(); if (pr && pr.catch) pr.catch(() => { ME.sil = null; });
+  } catch (e) { /* bez toho to taky jde */ }
+}
 function unlock() {
   if (ME.snd) {
+    silentLoop();
     if (!Zvuk.A.ctx) { Zvuk.A.pan = false; Zvuk.init(); if (Zvuk.A.ctx) Zvuk.A.ctx.onstatechange = () => { reportAudio(); render(); }; }
     else Zvuk.resume();
   }
   keepAwake();
   setTimeout(() => { reportAudio(); render(); }, 400);
 }
+['pointerup', 'touchend', 'click'].forEach(ev => document.addEventListener(ev, () => { if (ME.snd && !Zvuk.running()) unlock(); }, true));
 function reportAudio(force) {
   const on = ME.snd && Zvuk.running();
   if (force || on !== ME.audioRep) { ME.audioRep = on; send({ t: 'audio', on }); }
@@ -788,7 +802,7 @@ function netInfo() {
   if (!A) return 'nepřipojeno';
   const t = Math.round((performance.now() - A.t0) / 1000);
   const most = NO_MOST ? 'vypnuto' : A.cl.map(c => c.name + (c === A.hit ? ' ✓' : c.ok ? ' ·' : c.err ? ' ✗ ' + c.err : ' …')).join(', ');
-  return `${t} s · přímo: ${A.p2p} · náhradní cesta: ${most} · používám: ${ME.via || '—'}`;
+  return `${t} s · přímo: ${A.p2p} · náhradní cesta: ${most} · používám: ${ME.via || '—'} · zvuk: ${Zvuk.A.ctx ? Zvuk.A.ctx.state : 'neodemčen'}, přijato ${ME.nsnd || 0}`;
 }
 if (Q.has('ladit')) {
   const d = document.createElement('div'); d.id = 'ladit';
