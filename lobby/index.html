@@ -24,18 +24,6 @@ canvas#cv { background: var(--indigo); }
 canvas#cv.ui { background: transparent; }
 .net { position: fixed; left: 2vh; bottom: 1.4vh; margin: 0; font: italic 2vh/1.3 var(--font-display); color: var(--print); background: var(--deep); padding: 0.6vh 1.2vh; }
 .net:empty { display: none; }
-/* Kód hry (jen varianta s kódem): lístek nahoře uprostřed, v kole se zmenší. */
-.kod { position: fixed; left: 50%; top: 2.2vh; transform: translateX(-50%); margin: 0; padding: 1.2vh 3.4vh 1.4vh; text-align: center; color: var(--deep); background: var(--print);
-  box-shadow: 0 0 0 0.35vh var(--deep), 0 0 0 0.6vh var(--print); display: grid; justify-items: center; line-height: 1.1; }
-.kod[hidden] { display: none; }
-.kod-l { font: 500 2.1vh/1.2 var(--font-ui); letter-spacing: 0.04em; }
-.kod-n { font: 500 10vh/1.05 var(--font-display); font-variant-numeric: lining-nums tabular-nums; letter-spacing: 0.14em; margin-right: -0.14em; }
-.kod-t { font: italic 2.2vh/1.3 var(--font-display); }
-.kod-u { font: 1.7vh/1.3 var(--font-display); opacity: 0.7; margin-top: 0.4vh; }
-.kod.wait .kod-n { opacity: 0.35; }
-.kod.mini { top: 1.4vh; padding: 0.4vh 1.6vh 0.6vh; }
-.kod.mini .kod-l, .kod.mini .kod-t, .kod.mini .kod-u { display: none; }
-.kod.mini .kod-n { font-size: 4vh; }
 .help[hidden] { display: none; }
 .help { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(7, 13, 28, 0.86); padding: 16px; cursor: default; }
 .help-card { max-width: 64ch; max-height: 100%; overflow: auto; border: 3px double var(--print); padding: 20px 24px; background: var(--deep); font: 18px/1.5 var(--font-display); }
@@ -52,12 +40,6 @@ canvas#cv.ui { background: transparent; }
     <canvas id="cv" role="img" aria-label="Vánoční louka v modrotisku: pastýři ženou stádo oveček do Betléma"></canvas>
   </div>
   <p class="net" id="net" aria-live="polite"></p>
-  <div class="kod" id="kod" hidden>
-    <span class="kod-l">Kód hry</span>
-    <span class="kod-n" id="kodn">····</span>
-    <span class="kod-t">Naskenuj QR a opiš číslo</span>
-    <span class="kod-u" id="kodu"></span>
-  </div>
   <div class="help" id="help" hidden>
     <div class="help-card">
       <h2>Ovečky do Betléma</h2>
@@ -72,7 +54,7 @@ canvas#cv.ui { background: transparent; }
         <dt>L</dt><dd>Světlo a stíny zapnout / vypnout</dd>
         <dt>H</dt><dd>Tahle nápověda</dd>
       </dl>
-      <p>Hráči naskenují vytištěný QR kód a opíšou do mobilu čtyřmístný kód z horní části obrazovky. Mobil se stane ovladačem pastýře. Každá televize má vlastní kód, takže může běžet víc her najednou. Až dají všichni „připraven“, kolo začne. Volné pastýře vede počítač. Zvuk a hudba hrají z mobilů.</p>
+      <p>Hráči naskenují vytištěný QR kód a opíšou do mobilu čtyřmístný kód z karty vpravo dole. Mobil se stane ovladačem pastýře. Každá televize má vlastní kód, takže může běžet víc her najednou. Až dají všichni „připraven“, kolo začne. Volné pastýře vede počítač. Zvuk a hudba hrají z mobilů.</p>
       <p id="stav"></p>
       <p>Volby v adrese: <code>?cas=120</code> délka kola v sekundách, <code>?snih</code> zasněžená paleta, <code>?zvuk</code> zvuk i z televize, <code>?bezvlku</code> bez vlků. QR kód k vytištění je na stránce <code>tisk.html</code>.</p>
     </div>
@@ -1630,22 +1612,13 @@ function startSub(i) {                                                       // 
   if (G.mode === 'play' || G.mode === 'intro') return isHuman(i) ? '' : 'počítač';
   return p ? (p.ready ? 'připraven' : 'připojen') : 'volno';
 }
-function kodUpdate() {                                                     // LOBBY: kód hry na obrazovce (v kole jen malý)
-  const e = LOBBY && $('kod'); if (!e) return;
-  const up = PL.open || mostUp().length, t = up ? PL.code : '····';
-  e.hidden = false;
-  const n = $('kodn'); if (n.textContent !== t) n.textContent = t;
-  e.classList.toggle('mini', G.mode === 'play' || G.mode === 'intro');
-  e.classList.toggle('wait', !up);
-  const u = $('kodu'); if (u && !u.textContent) u.textContent = (location.host + location.pathname.replace(/[^/]*$/, '') + 'hrac.html').replace(/^localhost.*?\//, 'localhost/');
-}
+const lobbyUrl = () => location.host + location.pathname.replace(/[^/]*$/, '') + 'hrac.html';   // adresa pro mobil (kdyby chyběl QR); kód se kreslí v kartě vpravo dole (betlem.js)
 function sideUpdate() {                                                     // jen stav spojení (malý nápis v rohu, když něco nejde)
   PL.sideAt = clk();
   const net = !PL.host
     ? (PL.err === 'klic' ? 'Neplatný klíč – jen ukázka.' : PL.err === 'moved' ? 'Hra se přesunula na jinou obrazovku. Tady už jen ukázka.' : 'Ukázka – tahle obrazovka nemá klíč, mobily se k ní nepřipojí.')
     : PL.open || mostUp().length ? '' : PL.err === 'unavailable-id' ? (LOBBY ? 'Hledám volný kód…' : 'Místo drží jiné okno nebo předchozí spojení. Přebírám ho, obvykle do minuty…') : PL.err ? 'Čekám na připojení k serveru…' : 'Připojuji se…';
   const e = $('net'); if (e && e.textContent !== net) e.textContent = net;
-  kodUpdate();
   const st = $('stav');                                                       // stav v nápovědě (klávesa H)
   const viaMost = PL.slot.filter(p => p && p.conn.via).length;
   if (st) st.textContent = `Stav: klíč ${PL.host ? 'ano' : 'ne'}, server ${PL.open ? 'připojeno' : 'nepřipojeno'}${PL.err ? ' (' + PL.err + ')' : ''}, náhradní cesta ${MOST.on ? (mostUp().join(', ') || 'nepřipojeno') : 'vypnuto'}, hráči ${plCount()}${viaMost ? ' (' + viaMost + ' náhradní cestou)' : ''}, ${LOBBY ? 'kód ' + PL.code + ', ' : ''}ID ${PL.id || '–'}.`;
@@ -2541,6 +2514,16 @@ function drawCard(g, t, now) {
         g.textAlign = 'right'; g.font = `500 24px ${FONT_T}`; g.fillText(String(G.robots[i].score), x + w - 60, yy);
       });
     }
+  } else if (LOBBY) {                                                       // varianta s kódem: mimo kolo místo tečkových oveček kód hry
+    const go = lobbyLeft(now), up = PL.open || mostUp().length;
+    g.font = `18px ${FONT_L}`; setSpacing(g, 3); g.fillStyle = C.creamD; g.fillText('kód hry', cx + 1.5, y + 92); setSpacing(g, 0);
+    g.fillStyle = C.cream; g.font = `500 124px ${FONT_T}`; setSpacing(g, 16);
+    g.globalAlpha = up ? 1 : 0.35; g.fillText(up ? PL.code : '····', cx + 8, y + 168); g.globalAlpha = 1; setSpacing(g, 0);
+    g.font = `italic 30px ${FONT_T}`;
+    g.fillText(demo ? 'naskenuj QR a opiš číslo' : G.mode === 'intro' ? 'Pastýři, vzhůru!' : go ? `Začínáme za ${go} s` : 'až budete připraveni…', cx, y + 262);
+    g.font = `18px ${FONT_L}`; setSpacing(g, 2); g.fillStyle = C.creamD;
+    g.fillText(demo ? 'hrají až čtyři · zatím hraje počítač' : 'zažeňte stádo spolu do betléma', cx, y + 304); setSpacing(g, 0);
+    g.font = `16px ${FONT_T}`; g.globalAlpha = 0.75; g.fillText(lobbyUrl(), cx, y + h - 26); g.globalAlpha = 1;
   } else {
     const go = lobbyLeft(now);                                              // pozvánka (ukázka), čekárna, úvod kola
     const title = demo ? 'Naskenuj QR kód a hraj' : G.mode === 'intro' ? 'Pastýři, vzhůru!' : go ? `Začínáme za ${go} s` : 'Až budete připraveni…';
